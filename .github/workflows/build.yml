@@ -1,69 +1,168 @@
-name: Build ESP Overlay APK
+name: Build FFMod
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
-  build:
+  apk:
+    needs: native
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Tim va giai nen project.zip
+      - name: Tim source (tu giai nen zip neu can)
         run: |
-          ZIP=$(find . -iname "project.zip" -not -path "./work/*" | head -1)
-          if [ -z "$ZIP" ]; then
-            echo "::error::Khong tim thay project.zip trong repo."
-            exit 1
+          echo "== Noi dung repo =="; find . -path ./.git -prune -o -maxdepth 3 -print | head -60
+          S=$(find . -path ./.git -prune -o -name settings.gradle -print | head -n1)
+          if [ -z "$S" ]; then
+            Z=$(find . -path ./.git -prune -o -iname '*.zip' -print | sort | head -n1)
+            [ -n "$Z" ] || { echo "Khong co settings.gradle va khong co file .zip nao trong repo"; exit 1; }
+            echo "Giai nen $Z"
+            mkdir -p _src && unzip -q -o "$Z" -d _src
+            S=$(find _src -name settings.gradle | head -n1)
+            [ -n "$S" ] || { echo "Zip khong chua settings.gradle"; exit 1; }
           fi
-          echo "Tim thay: $ZIP"
-          mkdir -p work
-          unzip -q "$ZIP" -d work
-          DIR=$(dirname "$(find work -name settings.gradle | head -1)")
-          if [ -z "$DIR" ] || [ "$DIR" = "." ]; then
-            echo "::error::Khong tim thay settings.gradle trong project.zip."
-            exit 1
-          fi
-          echo "Project dir: $DIR"
-          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "ROOT=$(dirname "$S")" >> $GITHUB_ENV
+          echo "Project root: $(dirname "$S")"
+
+      # APK nhung san libffmod_170.so / libffmod_197.so trong assets (app tu chep vao /data/local/tmp khi bam bat)
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: libffmod_*
+          path: so
+          merge-multiple: true
+
+      - name: Chep .so vao assets
+        run: |
+          mkdir -p "$ROOT/app/src/main/assets"
+          cp so/libffmod_170.so so/libffmod_197.so "$ROOT/app/src/main/assets/"
+          ls -la "$ROOT/app/src/main/assets"
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Cai Android SDK (khong dung action ben thu ba)
-        run: |
-          export ANDROID_SDK_ROOT="$HOME/android-sdk"
-          mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools"
-          cd "$ANDROID_SDK_ROOT/cmdline-tools"
-          curl -s -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
-          unzip -q cmdline-tools.zip
-          mv cmdline-tools latest
-          rm cmdline-tools.zip
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
-          echo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_SDK_ROOT" \
-            "platform-tools" "platforms;android-34" "build-tools;34.0.0" > /dev/null
-          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_SDK_ROOT" --licenses > /dev/null || true
+      - uses: android-actions/setup-android@v3
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v3
         with:
-          gradle-version: '8.5'
+          gradle-version: '8.4'
 
-      - name: Build debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Build APK
+        working-directory: ${{ env.ROOT }}
         run: gradle assembleDebug --no-daemon --stacktrace
-
-      - name: Tim APK da build
-        if: always()
-        run: find "${{ env.PROJECT_DIR }}" -name "*.apk" || true
 
       - uses: actions/upload-artifact@v4
         with:
-          name: esp-overlay-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          name: FFMod-APK
+          path: ${{ env.ROOT }}/app/build/outputs/apk/debug/*.apk
+
+  native:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        ver: [170, 197]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tim thu muc native
+        run: |
+          C=$(find . -path ./.git -prune -o -path '*/native/CMakeLists.txt' -print | head -n1)
+          if [ -z "$C" ]; then
+            Z=$(find . -path ./.git -prune -o -iname '*.zip' -print | sort | head -n1)
+            [ -n "$Z" ] || { echo "Khong co native/CMakeLists.txt va khong co file .zip nao"; exit 1; }
+            mkdir -p _src && unzip -q -o "$Z" -d _src
+            C=$(find _src -path '*/native/CMakeLists.txt' | head -n1)
+            [ -n "$C" ] || { echo "Zip khong chua native/CMakeLists.txt"; exit 1; }
+          fi
+          echo "NATIVE=$(dirname "$C")" >> $GITHUB_ENV
+          echo "Native dir: $(dirname "$C")"
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r26d
+
+      # Dobby master hong -> thay bang And64InlineHook (shim giu nguyen ten DobbyHook de khoi sua code)
+      - name: Thay Dobby bang And64InlineHook
+        run: |
+          git clone -q --depth 1 https://github.com/Rprop/And64InlineHook.git "$NATIVE/third_party_and64"
+          ls "$NATIVE/third_party_and64"
+          cat > "$NATIVE/include/dobby.h" << 'EOF'
+          #pragma once
+          #include "And64InlineHook.hpp"
+          typedef void (*dobby_dummy_func_t)(void);
+          template <class T>
+          static inline int DobbyHook(T addr, dobby_dummy_func_t repl, dobby_dummy_func_t* orig) {
+            A64HookFunction(reinterpret_cast<void*>(addr), reinterpret_cast<void*>(repl), reinterpret_cast<void**>(orig));
+            return 0;
+          }
+          EOF
+          cat > "$NATIVE/CMakeLists.txt" << 'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(ffmod_native CXX)
+          set(FF_VER 170 CACHE STRING "170 hoac 197")
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+          set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+          add_library(ffmod SHARED src/main.cpp src/util.cpp src/net.cpp src/game.cpp src/hooks.cpp src/guard.cpp src/track.cpp src/aim.cpp src/god.cpp src/speed.cpp src/gfx.cpp src/flystate.cpp third_party_and64/And64InlineHook.cpp)
+          set_target_properties(ffmod PROPERTIES OUTPUT_NAME "ffmod_${FF_VER}")
+          target_compile_definitions(ffmod PRIVATE FF_VER=${FF_VER})
+          target_compile_options(ffmod PRIVATE -O2 -fno-exceptions -fno-rtti -Wall -Wno-unused-function)
+          target_include_directories(ffmod PRIVATE include third_party_and64)
+          target_link_libraries(ffmod PRIVATE log dl)
+          EOF
+
+      - name: Configure
+        run: |
+          cmake -S "$NATIVE" -B build_${{ matrix.ver }} \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFF_VER=${{ matrix.ver }}
+
+      - name: Build libffmod_${{ matrix.ver }}.so
+        run: |
+          cmake --build build_${{ matrix.ver }} -j
+          find build_${{ matrix.ver }} -name 'libffmod_*.so'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libffmod_${{ matrix.ver }}
+          path: build_${{ matrix.ver }}/libffmod_${{ matrix.ver }}.so
+
+  ext:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tim native_ext
+        run: |
+          C=$(find . -path ./.git -prune -o -path '*/native_ext/CMakeLists.txt' -print | head -n1)
+          [ -n "$C" ] || { echo "Khong thay native_ext/CMakeLists.txt trong repo"; exit 1; }
+          echo "EXT=$(dirname "$C")" >> $GITHUB_ENV
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r26d
+
+      - name: Build ffmext (arm64-v8a)
+        run: |
+          cmake -S "$EXT" -B build_ext \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_ext -j
+          file build_ext/ffmext || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmext
+          path: build_ext/ffmext
